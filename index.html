@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!-- Airwave — camera-controlled theremin: hands, mouth and eyes make music. MediaPipe + Tone.js, no build. -->
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Airwave</title>
+<style>
+  :root { --accent: #b18cff; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; background: #000; color: #fff; font-family: "Space Mono", ui-monospace, Menlo, monospace; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #cam { display: none; }
+  #canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .overlay { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #000; z-index: 10; transition: opacity .6s ease; }
+  .overlay.hidden { opacity: 0; pointer-events: none; }
+  h1 { font-size: clamp(48px, 9vw, 120px); letter-spacing: .18em; font-weight: 400; margin-bottom: 8px; }
+  h1 span { color: var(--accent); }
+  .sub { color: #888; font-size: 13px; letter-spacing: .3em; text-transform: uppercase; margin-bottom: 48px; }
+  .guide { display: grid; grid-template-columns: repeat(3, minmax(180px, 220px)); gap: 1px; background: #222; border: 1px solid #222; margin-bottom: 48px; }
+  .guide div { background: #000; padding: 18px 16px; font-size: 11px; line-height: 1.7; color: #aaa; }
+  .guide b { display: block; color: #fff; font-size: 12px; letter-spacing: .1em; margin-bottom: 6px; }
+  #startBtn { background: none; border: 1px solid #fff; color: #fff; font: inherit; font-size: 14px; letter-spacing: .3em; padding: 18px 56px; cursor: pointer; transition: background .2s, color .2s; }
+  #startBtn:hover { background: #fff; color: #000; }
+  #status { margin-top: 20px; color: #666; font-size: 11px; letter-spacing: .15em; min-height: 16px; }
+  #hud { position: fixed; left: 0; right: 0; bottom: 0; display: flex; align-items: flex-end; justify-content: space-between; padding: 20px 24px; z-index: 5; pointer-events: none; opacity: 0; transition: opacity .6s ease; }
+  #hud.on { opacity: 1; }
+  .presets { display: flex; gap: 1px; background: #222; border: 1px solid #222; pointer-events: auto; }
+  .preset { background: #000; color: #666; font-size: 11px; letter-spacing: .15em; padding: 10px 16px; cursor: pointer; transition: color .2s; }
+  .preset.active { color: var(--accent); }
+  .readout { text-align: right; }
+  #noteName { font-size: 42px; line-height: 1; color: var(--accent); text-shadow: 0 0 24px var(--accent); }
+  #octDots { font-size: 12px; color: #555; letter-spacing: .4em; margin-top: 6px; }
+  #octDots b { color: #fff; }
+  #brand { position: fixed; top: 20px; left: 24px; z-index: 5; font-size: 13px; letter-spacing: .35em; color: #fff; opacity: 0; transition: opacity .6s; }
+  #brand.on { opacity: 1; }
+  #brand i { font-style: normal; color: var(--accent); }
+  #hint { position: fixed; top: 20px; right: 24px; z-index: 5; font-size: 11px; color: #555; letter-spacing: .1em; text-align: right; line-height: 1.8; opacity: 0; transition: opacity .6s; }
+  #hint.on { opacity: 1; }
+  #mobileMsg { display: none; }
+  @media (max-width: 820px), (pointer: coarse) {
+    #mobileMsg { position: fixed; inset: 0; z-index: 99; background: #000; display: flex; align-items: center; justify-content: center; text-align: center; padding: 32px; font-size: 14px; letter-spacing: .1em; line-height: 2; color: #aaa; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div id="brand">AIR<i>WAVE</i></div>
+<div id="hint">
+  RIGHT HAND HEIGHT — PITCH · CLOSE FIST — TONE · PINCH — VIBRATO<br>
+  LEFT HAND HEIGHT — VOLUME · FINGERS 1-5 — OCTAVE<br>
+  OPEN MOUTH — WAH · LONG BLINK — ECHO BURST · THUMB OUT 1s — PRESET
+</div>
+
+<div id="hud">
+  <div class="presets" id="presetBar"></div>
+  <div class="readout">
+    <div id="noteName">—</div>
+    <div id="octDots">OCT <span id="octVal"></span></div>
+  </div>
+</div>
+
+<div class="overlay" id="startOverlay">
+  <h1>AIR<span>WAVE</span></h1>
+  <div class="sub">play music with your body</div>
+  <div class="guide">
+    <div><b>HANDS</b>right hand height = pitch · fist = tone shape · pinch = vibrato · left hand height = volume · fingers 1–5 = octave</div>
+    <div><b>MOUTH</b>open your mouth to sweep the wah filter — the wider, the brighter</div>
+    <div><b>EYES</b>a long deliberate blink fires an echo burst · hold a thumb out sideways for 1s to switch instrument</div>
+  </div>
+  <button id="startBtn">START</button>
+  <div id="status"></div>
+</div>
+
+<div id="mobileMsg">AIRWAVE is a desktop instrument.<br>Open it on a computer with a camera.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/tone@14.8.49/build/Tone.js"></script>
+<script type="module">
+import { FilesetResolver, HandLandmarker, FaceLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const SCALE = [0, 2, 4, 7, 9];
+const NOTE_NAMES = ["C", "D", "E", "G", "A"];
+const SPAN = 11;
+
+const PRESETS = [
+  { name: "DREAM",    accent: "#b18cff", soft: "sine",     hard: "sawtooth", filter: 1400, reverb: 0.55, delay: 0.25, glide: 0.10, octOffset: 0,  vibBase: 0.05 },
+  { name: "THEREMIN", accent: "#6ef3ff", soft: "sine",     hard: "triangle", filter: 3200, reverb: 0.20, delay: 0.08, glide: 0.05, octOffset: 0,  vibBase: 0.18 },
+  { name: "ORGAN",    accent: "#ffd76e", soft: "sine",     hard: "square",   filter: 2200, reverb: 0.40, delay: 0.12, glide: 0.02, octOffset: 0,  vibBase: 0.03 },
+  { name: "BASS",     accent: "#ff6ea9", soft: "triangle", hard: "sawtooth", filter: 700,  reverb: 0.15, delay: 0.10, glide: 0.06, octOffset: -2, vibBase: 0.02 },
+];
+
+const cam = document.getElementById("cam");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const startOverlay = document.getElementById("startOverlay");
+const statusEl = document.getElementById("status");
+const noteEl = document.getElementById("noteName");
+const octEl = document.getElementById("octVal");
+const presetBar = document.getElementById("presetBar");
+
+let handLandmarker, faceLandmarker;
+let running = false;
+let presetIdx = 0;
+
+let oscSoft, oscHard, xfade, filter, vibrato, ampGain, delay, reverb, limiter;
+
+let smPitchY = 0.5, smVolY = 0.5, smMorph = 0, smJaw = 0, smPinch = 0;
+let curNote = null, curOct = 4, targetOct = 4, octCandidate = 4, octCandidateSince = 0;
+let blinkStart = 0, blinkFired = false, burstFlash = 0;
+let thumbStart = 0, thumbProgress = 0, lastSwitch = 0;
+let handsSeen = 0, level = 0;
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+function setAccent(color) {
+  document.documentElement.style.setProperty("--accent", color);
+}
+
+function buildPresetBar() {
+  PRESETS.forEach((p, i) => {
+    const el = document.createElement("div");
+    el.className = "preset" + (i === presetIdx ? " active" : "");
+    el.textContent = p.name;
+    el.onclick = () => applyPreset(i);
+    presetBar.appendChild(el);
+  });
+}
+
+function applyPreset(i) {
+  presetIdx = i;
+  const p = PRESETS[i];
+  setAccent(p.accent);
+  document.querySelectorAll(".preset").forEach((el, j) => el.classList.toggle("active", j === i));
+  if (!oscSoft) return;
+  oscSoft.type = p.soft;
+  oscHard.type = p.hard;
+  filter.frequency.rampTo(p.filter, 0.2);
+  reverb.wet.rampTo(p.reverb, 0.3);
+  delay.wet.rampTo(p.delay, 0.3);
+}
+
+async function initAudio() {
+  await Tone.start();
+  limiter = new Tone.Limiter(-3).toDestination();
+  reverb = new Tone.Reverb({ decay: 5, wet: PRESETS[0].reverb }).connect(limiter);
+  delay = new Tone.FeedbackDelay({ delayTime: 0.32, feedback: 0.45, wet: PRESETS[0].delay }).connect(reverb);
+  ampGain = new Tone.Gain(0).connect(delay);
+  vibrato = new Tone.Vibrato({ frequency: 5.5, depth: PRESETS[0].vibBase }).connect(ampGain);
+  filter = new Tone.Filter({ frequency: PRESETS[0].filter, type: "lowpass", rolloff: -24, Q: 2 }).connect(vibrato);
+  xfade = new Tone.CrossFade(0).connect(filter);
+  oscSoft = new Tone.Oscillator(220, PRESETS[0].soft).connect(xfade.a).start();
+  oscHard = new Tone.Oscillator(220, PRESETS[0].hard).connect(xfade.b).start();
+}
+
+async function initVision() {
+  statusEl.textContent = "LOADING TRACKING MODELS…";
+  const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+    runningMode: "VIDEO", numHands: 2,
+  });
+  faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" },
+    runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true,
+  });
+}
+
+async function initCamera() {
+  statusEl.textContent = "REQUESTING CAMERA…";
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+  cam.srcObject = stream;
+  await new Promise(res => { cam.onloadedmetadata = res; });
+  await cam.play();
+  canvas.width = cam.videoWidth;
+  canvas.height = cam.videoHeight;
+}
+
+const FINGERS = [[8, 6], [12, 10], [16, 14], [20, 18]];
+
+function extendedFingers(lm) {
+  const wrist = lm[0];
+  let count = 0;
+  const states = [];
+  for (const [tip, pip] of FINGERS) {
+    const dTip = Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y);
+    const dPip = Math.hypot(lm[pip].x - wrist.x, lm[pip].y - wrist.y);
+    const ext = dTip > dPip * 1.08;
+    states.push(ext);
+    if (ext) count++;
+  }
+  const thumbExt = Math.hypot(lm[4].x - lm[17].x, lm[4].y - lm[17].y) > Math.hypot(lm[2].x - lm[17].x, lm[2].y - lm[17].y) * 1.15;
+  return { count: count + (thumbExt ? 1 : 0), fourCount: count, thumbExt, states };
+}
+
+function handClosure(lm) {
+  const wrist = lm[0];
+  const size = Math.hypot(lm[9].x - wrist.x, lm[9].y - wrist.y);
+  let sum = 0;
+  for (const [tip] of FINGERS) sum += Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y);
+  const avg = sum / 4 / size;
+  return clamp((1.75 - avg) / 0.9, 0, 1);
+}
+
+function pinchAmount(lm) {
+  const size = Math.hypot(lm[9].x - lm[0].x, lm[9].y - lm[0].y);
+  const d = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) / size;
+  return clamp((0.5 - d) / 0.4, 0, 1);
+}
+
+function isThumbOut(lm, f) {
+  if (!f.thumbExt || f.fourCount > 0) return false;
+  const dx = Math.abs(lm[4].x - lm[2].x);
+  const dy = Math.abs(lm[4].y - lm[2].y);
+  return dx > dy * 1.3;
+}
+
+const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const LIPS = [61,146,91,181,84,17,314,405,321,375,291,308,324,318,402,317,14,87,178,88,95,61];
+
+function drawHand(lm, accent, isPitch) {
+  ctx.strokeStyle = "rgba(255,255,255,0.65)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  for (const [a, b] of HAND_CONNECTIONS) {
+    ctx.moveTo(lm[a].x * canvas.width, lm[a].y * canvas.height);
+    ctx.lineTo(lm[b].x * canvas.width, lm[b].y * canvas.height);
+  }
+  ctx.stroke();
+  ctx.fillStyle = accent;
+  for (const p of lm) {
+    ctx.beginPath();
+    ctx.arc(p.x * canvas.width, p.y * canvas.height, 2.2, 0, 7);
+    ctx.fill();
+  }
+  if (isPitch) {
+    const w = lm[0];
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.35 + level * 0.5;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(w.x * canvas.width, w.y * canvas.height, 26 + level * 40, 0, 7);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawFace(lm, accent) {
+  ctx.strokeStyle = "rgba(255,255,255,0.5)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i < LIPS.length - 1; i++) {
+    ctx.moveTo(lm[LIPS[i]].x * canvas.width, lm[LIPS[i]].y * canvas.height);
+    ctx.lineTo(lm[LIPS[i + 1]].x * canvas.width, lm[LIPS[i + 1]].y * canvas.height);
+  }
+  ctx.stroke();
+  if (smJaw > 0.08) {
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = smJaw * 0.5;
+    const cx = lm[13].x * canvas.width, cy = (lm[13].y + lm[14].y) / 2 * canvas.height;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 8 + smJaw * 30, 0, 7);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function noteFromPosition(y, octave) {
+  const t = clamp(1 - y, 0, 1);
+  const idx = Math.round(t * (SPAN - 1));
+  const deg = idx % SCALE.length;
+  const octUp = Math.floor(idx / SCALE.length);
+  const midi = 12 * (octave + 1 + octUp) + SCALE[deg];
+  return { midi, name: NOTE_NAMES[deg], oct: octave + octUp };
+}
+
+function fireBurst() {
+  const now = Tone.now();
+  delay.wet.cancelScheduledValues(now);
+  delay.wet.setValueAtTime(0.85, now);
+  delay.wet.linearRampToValueAtTime(PRESETS[presetIdx].delay, now + 1.6);
+  reverb.wet.cancelScheduledValues(now);
+  reverb.wet.setValueAtTime(0.9, now);
+  reverb.wet.linearRampToValueAtTime(PRESETS[presetIdx].reverb, now + 2.0);
+  burstFlash = 1;
+}
+
+let lastVideoTime = -1;
+
+function loop() {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (cam.currentTime === lastVideoTime) return;
+  lastVideoTime = cam.currentTime;
+
+  const handRes = handLandmarker.detectForVideo(cam, now);
+  const faceRes = faceLandmarker.detectForVideo(cam, now);
+  const p = PRESETS[presetIdx];
+
+  ctx.save();
+  ctx.scale(-1, 1);
+  ctx.translate(-canvas.width, 0);
+  ctx.drawImage(cam, 0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "rgba(0,0,0,0.55)";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (burstFlash > 0.01) {
+    ctx.fillStyle = p.accent;
+    ctx.globalAlpha = burstFlash * 0.12;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalAlpha = 1;
+    burstFlash *= 0.92;
+  }
+
+  const hands = handRes.landmarks || [];
+  handsSeen = hands.length;
+  let pitchHand = null, volHand = null;
+
+  if (hands.length === 1) pitchHand = hands[0];
+  else if (hands.length >= 2) {
+    const mx = hands.map(lm => 1 - lm[0].x);
+    if (mx[0] >= mx[1]) { pitchHand = hands[0]; volHand = hands[1]; }
+    else { pitchHand = hands[1]; volHand = hands[0]; }
+  }
+
+  let thumbHeld = false;
+  for (const lm of hands) {
+    const f = extendedFingers(lm);
+    if (isThumbOut(lm, f)) thumbHeld = true;
+  }
+  if (thumbHeld && now - lastSwitch > 1500) {
+    if (!thumbStart) thumbStart = now;
+    thumbProgress = clamp((now - thumbStart) / 1000, 0, 1);
+    if (thumbProgress >= 1) {
+      applyPreset((presetIdx + 1) % PRESETS.length);
+      lastSwitch = now;
+      thumbStart = 0;
+      thumbProgress = 0;
+    }
+  } else if (!thumbHeld) {
+    thumbStart = 0;
+    thumbProgress = 0;
+  }
+
+  if (pitchHand) {
+    smPitchY = lerp(smPitchY, pitchHand[0].y, 0.35);
+    smMorph = lerp(smMorph, handClosure(pitchHand), 0.2);
+    smPinch = lerp(smPinch, pinchAmount(pitchHand), 0.25);
+  }
+  if (volHand) {
+    smVolY = lerp(smVolY, volHand[0].y, 0.3);
+    const f = extendedFingers(volHand);
+    if (f.count >= 1 && f.count <= 5) {
+      if (f.count !== octCandidate) { octCandidate = f.count; octCandidateSince = now; }
+      else if (now - octCandidateSince > 350) targetOct = 1 + f.count;
+    }
+  }
+
+  let jawOpen = 0, blinkL = 0, blinkR = 0;
+  const face = faceRes.faceLandmarks && faceRes.faceLandmarks[0];
+  if (faceRes.faceBlendshapes && faceRes.faceBlendshapes[0]) {
+    for (const c of faceRes.faceBlendshapes[0].categories) {
+      if (c.categoryName === "jawOpen") jawOpen = c.score;
+      else if (c.categoryName === "eyeBlinkLeft") blinkL = c.score;
+      else if (c.categoryName === "eyeBlinkRight") blinkR = c.score;
+    }
+  }
+  smJaw = lerp(smJaw, jawOpen, 0.3);
+
+  const blinking = blinkL > 0.55 && blinkR > 0.55;
+  if (blinking) {
+    if (!blinkStart) blinkStart = now;
+    if (!blinkFired && now - blinkStart > 280) { fireBurst(); blinkFired = true; }
+  } else { blinkStart = 0; blinkFired = false; }
+
+  if (oscSoft) {
+    if (pitchHand) {
+      const note = noteFromPosition(smPitchY, clamp(targetOct + p.octOffset, 0, 7));
+      const freq = Tone.Frequency(note.midi, "midi").toFrequency();
+      oscSoft.frequency.rampTo(freq, p.glide);
+      oscHard.frequency.rampTo(freq, p.glide);
+      curNote = note.name;
+      curOct = note.oct;
+      const vol = volHand ? clamp(1 - smVolY, 0, 1) : 0.7;
+      level = vol;
+      ampGain.gain.rampTo(vol * 0.65, 0.08);
+      xfade.fade.rampTo(smMorph, 0.1);
+      vibrato.depth.rampTo(p.vibBase + smPinch * 0.5, 0.1);
+      const wah = p.filter * Math.pow(2, smJaw * 2.6);
+      filter.frequency.rampTo(clamp(wah, 80, 12000), 0.06);
+    } else {
+      level = lerp(level, 0, 0.2);
+      ampGain.gain.rampTo(0, 0.25);
+      curNote = null;
+    }
+  }
+
+  for (const lm of hands) drawHand(lm, p.accent, lm === pitchHand);
+  if (face) drawFace(face, p.accent);
+
+  if (thumbProgress > 0) {
+    ctx.strokeStyle = p.accent;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(canvas.width / 2, canvas.height / 2, 46, -Math.PI / 2, -Math.PI / 2 + thumbProgress * Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.font = "13px 'Space Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.save();
+    ctx.scale(-1, 1);
+    ctx.fillText("SWITCHING…", -canvas.width / 2, canvas.height / 2 + 78);
+    ctx.restore();
+  }
+  ctx.restore();
+
+  noteEl.textContent = curNote ? curNote + curOct : "—";
+  octEl.innerHTML = [1,2,3,4,5].map(n => (n === targetOct - 1 ? "<b>●</b>" : "○")).join(" ");
+}
+
+document.getElementById("startBtn").onclick = async () => {
+  const btn = document.getElementById("startBtn");
+  btn.disabled = true;
+  try {
+    await initAudio();
+    await initVision();
+    await initCamera();
+  } catch (e) {
+    statusEl.textContent = "ERROR: " + (e.message || e) + " — check camera permission and reload.";
+    btn.disabled = false;
+    return;
+  }
+  startOverlay.classList.add("hidden");
+  document.getElementById("hud").classList.add("on");
+  document.getElementById("brand").classList.add("on");
+  document.getElementById("hint").classList.add("on");
+  running = true;
+  loop();
+};
+
+window.addEventListener("keydown", e => {
+  const n = parseInt(e.key);
+  if (n >= 1 && n <= PRESETS.length) applyPreset(n - 1);
+});
+
+buildPresetBar();
+setAccent(PRESETS[0].accent);
+</script>
+</body>
+</html>
