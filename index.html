@@ -5,6 +5,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Airwave</title>
+<link rel="icon" href="data:,">
 <style>
   :root { --accent: #b18cff; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -157,17 +158,30 @@ async function initAudio() {
   oscHard = new Tone.Oscillator(220, PRESETS[0].hard).connect(xfade.b).start();
 }
 
+async function withRetry(label, fn) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try { return await fn(); }
+    catch (e) {
+      if (attempt === 3) throw e;
+      statusEl.textContent = label + " FAILED — RETRYING (" + attempt + "/2)…";
+      await new Promise(r => setTimeout(r, 1200 * attempt));
+    }
+  }
+}
+
 async function initVision() {
-  statusEl.textContent = "LOADING TRACKING MODELS…";
-  const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
-  handLandmarker = await HandLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+  statusEl.textContent = "LOADING TRACKING ENGINE…";
+  const vision = await withRetry("ENGINE", () => FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"));
+  statusEl.textContent = "LOADING HAND MODEL…";
+  handLandmarker = await withRetry("HAND MODEL", () => HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: "models/hand_landmarker.task", delegate: "GPU" },
     runningMode: "VIDEO", numHands: 2,
-  });
-  faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" },
+  }));
+  statusEl.textContent = "LOADING FACE MODEL…";
+  faceLandmarker = await withRetry("FACE MODEL", () => FaceLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: "models/face_landmarker.task", delegate: "GPU" },
     runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true,
-  });
+  }));
 }
 
 async function initCamera() {
@@ -425,12 +439,24 @@ function loop() {
 document.getElementById("startBtn").onclick = async () => {
   const btn = document.getElementById("startBtn");
   btn.disabled = true;
+  let step = "AUDIO";
   try {
     await initAudio();
+    step = "TRACKING";
     await initVision();
+    step = "CAMERA";
     await initCamera();
   } catch (e) {
-    statusEl.textContent = "ERROR: " + (e.message || e) + " — check camera permission and reload.";
+    const msg = e && (e.message || String(e)) || "unknown error";
+    if (step === "CAMERA") {
+      statusEl.textContent = /denied|dismissed|NotAllowed/i.test(msg)
+        ? "CAMERA ACCESS DENIED — allow the camera for this site and press START again."
+        : "CAMERA ERROR: " + msg + " — is another app using the camera?";
+    } else if (step === "TRACKING") {
+      statusEl.textContent = "COULD NOT LOAD TRACKING (" + msg + ") — check your internet connection and press START again.";
+    } else {
+      statusEl.textContent = "AUDIO ERROR: " + msg + " — press START again.";
+    }
     btn.disabled = false;
     return;
   }
